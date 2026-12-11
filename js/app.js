@@ -1,6 +1,8 @@
-// js/app.js - App Shell, Service Worker, IndexedDB y Renderizado Dinámico (CSR)
+// js/app.js - App Shell, Service Worker, IndexedDB, Background Sync y Renderizado Dinámico (CSR)
 
 console.log('App Shell de DevConnect inicializado correctamente.');
+
+const SYNC_TAG = 'sync-posts';
 
 function escaparHTML(texto = '') {
     return texto
@@ -58,6 +60,22 @@ async function cargarYRenderizarPosts() {
     }
 }
 
+async function solicitarSincronizacionSegundoPlano() {
+    if (!('serviceWorker' in navigator)) return;
+
+    try {
+        const registro = await navigator.serviceWorker.ready;
+        if ('sync' in registro) {
+            await registro.sync.register(SYNC_TAG);
+            console.log(`Background Sync registrado con tag "${SYNC_TAG}".`);
+        } else if (navigator.onLine && registro.active) {
+            registro.active.postMessage({ type: 'TRIGGER_SYNC' });
+        }
+    } catch (error) {
+        console.warn('No se pudo registrar Background Sync en este momento:', error);
+    }
+}
+
 document.addEventListener('DOMContentLoaded', async() => {
     const modal = document.getElementById('modal-post');
     const btnAbrirModal = document.getElementById('btn-abrir-modal');
@@ -112,6 +130,8 @@ document.addEventListener('DOMContentLoaded', async() => {
                 contenido: inputContenido.value
             });
 
+            await solicitarSincronizacionSegundoPlano();
+
             cerrarModal();
             await cargarYRenderizarPosts();
         });
@@ -124,14 +144,32 @@ document.addEventListener('DOMContentLoaded', async() => {
 
             const id = btnEliminar.dataset.eliminarId;
             await eliminarPost(id);
+            await solicitarSincronizacionSegundoPlano();
             await cargarYRenderizarPosts();
         });
     }
 
     if (btnSync) {
         btnSync.addEventListener('click', async() => {
+            await solicitarSincronizacionSegundoPlano();
             await cargarYRenderizarPosts();
-            alert('Feed actualizado desde IndexedDB.');
+            const pendientes = await contarPendientesSync();
+            alert(`Feed actualizado. Operaciones pendientes en cola: ${pendientes}`);
+        });
+    }
+
+    window.addEventListener('online', async() => {
+        console.log('Conexión restablecida: solicitando sincronización de cola...');
+        await solicitarSincronizacionSegundoPlano();
+        await cargarYRenderizarPosts();
+    });
+
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', async(event) => {
+            if (event.data?.type === 'SYNC_COMPLETED') {
+                console.log(`Cola sincronizada (${event.data.procesadas} operación(es)).`);
+                await cargarYRenderizarPosts();
+            }
         });
     }
 

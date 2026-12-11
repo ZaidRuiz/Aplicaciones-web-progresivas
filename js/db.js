@@ -1,8 +1,9 @@
-// js/db.js - Capa de persistencia con IndexedDB (librería idb v7)
+// js/db.js - Capa de persistencia con IndexedDB y cola de sincronización (librería idb v7)
 
 const DB_NAME = 'DevConnectDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'posts';
+const QUEUE_STORE = 'syncQueue';
 
 const postsSemilla = [{
         autor: 'Ana Martínez',
@@ -28,6 +29,14 @@ async function initDB() {
                 });
                 store.createIndex('autor', 'autor', { unique: false });
             }
+
+            if (!db.objectStoreNames.contains(QUEUE_STORE)) {
+                const queueStore = db.createObjectStore(QUEUE_STORE, {
+                    keyPath: 'id',
+                    autoIncrement: true
+                });
+                queueStore.createIndex('estado', 'estado', { unique: false });
+            }
         }
     });
 }
@@ -47,11 +56,10 @@ async function seedInitialPostsIfEmpty() {
 async function obtenerPosts() {
     const db = await initDB();
     const items = await db.getAll(STORE_NAME);
-    // Mostrar los más recientes primero
     return items.sort((a, b) => b.id - a.id);
 }
 
-async function agregarPost({ autor, contenido }) {
+async function agregarPost({ autor, contenido }, opciones = { encolarSync: true }) {
     const db = await initDB();
     const autorLimpio = autor.trim();
     const contenidoLimpio = contenido.trim();
@@ -65,14 +73,57 @@ async function agregarPost({ autor, contenido }) {
         autor: autorLimpio,
         tiempo: `Hoy · ${hora}`,
         contenido: contenidoLimpio,
-        avatar
+        avatar,
+        sincronizado: navigator.onLine
     };
 
     const id = await db.add(STORE_NAME, nuevoRegistro);
-    return {...nuevoRegistro, id };
+    const postGuardado = {...nuevoRegistro, id };
+
+    if (opciones.encolarSync) {
+        await encolarOperacion({
+            tipo: 'CREAR_POST',
+            payload: postGuardado
+        });
+    }
+
+    return postGuardado;
 }
 
-async function eliminarPost(id) {
+async function eliminarPost(id, opciones = { encolarSync: true }) {
     const db = await initDB();
-    await db.delete(STORE_NAME, Number(id));
+    const postId = Number(id);
+    await db.delete(STORE_NAME, postId);
+
+    if (opciones.encolarSync) {
+        await encolarOperacion({
+            tipo: 'ELIMINAR_POST',
+            payload: { id: postId }
+        });
+    }
+}
+
+async function encolarOperacion({ tipo, payload }) {
+    const db = await initDB();
+    const operacion = {
+        tipo,
+        payload,
+        estado: 'pendiente',
+        creadoEn: new Date().toISOString(),
+        sinConexionAlCrear: !navigator.onLine
+    };
+    return db.add(QUEUE_STORE, operacion);
+}
+
+async function obtenerColaPendiente() {
+    const db = await initDB();
+    const items = await db.getAll(QUEUE_STORE);
+    return items
+        .filter(item => item.estado === 'pendiente')
+        .sort((a, b) => a.id - b.id);
+}
+
+async function contarPendientesSync() {
+    const pendientes = await obtenerColaPendiente();
+    return pendientes.length;
 }
