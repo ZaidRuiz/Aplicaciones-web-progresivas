@@ -1,15 +1,17 @@
-// sw.js - Service Worker con Precaché e Intercepción (Versión 2)
-const CACHE_NAME = 'devconnect-shell-v3';
+// sw.js - Service Worker con Precaché e Intercepción
+const CACHE_NAME = 'devconnect-shell-v6';
 
 // Lista de recursos estáticos esenciales del proyecto
 const STATIC_ASSETS = [
     '/',
-    '/index.html', // <--- CAMBIA '/src/index.html' POR '/index.html'
+    '/index.html',
     '/css/style.css',
+    '/js/db.js',
     '/js/app.js',
     '/manifest.json',
     '/images/im192.png',
     '/images/im512.png',
+    'https://cdn.jsdelivr.net/npm/idb@7/build/umd.js',
     'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css'
 ];
 

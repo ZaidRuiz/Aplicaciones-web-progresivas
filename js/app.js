@@ -1,67 +1,146 @@
-// js/app.js - App Shell, Service Worker y Renderizado Dinámico (CSR)
+// js/app.js - App Shell, Service Worker, IndexedDB y Renderizado Dinámico (CSR)
 
 console.log('App Shell de DevConnect inicializado correctamente.');
 
-// Simulación de datos dinámicos (en futuras clases vendrán de IndexedDB o una API REST)
-const postsDeEjemplo = [{
-        autor: "Ana Martínez",
-        tiempo: "Hace 5 minutos",
-        contenido: "¡Logré configurar mi Service Worker con estrategia Cache First! 🚀",
-        avatar: "A"
-    },
-    {
-        autor: "Carlos López",
-        tiempo: "Hace 15 minutos",
-        contenido: "Probando el renderizado dinámico en el cliente para el App Shell de DevConnect.",
-        avatar: "C"
-    }
-];
+function escaparHTML(texto = '') {
+    return texto
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#039;');
+}
 
-// Función para renderizar tarjetas HTML en el DOM (Client-Side Rendering)
 function renderizarFeed(posts) {
     const contenedorFeed = document.getElementById('feed');
     if (!contenedorFeed) return;
 
-    // Limpiamos el contenedor (o quitamos el spinner de carga)
-    contenedorFeed.innerHTML = '';
-
-    // Generamos el HTML dinámicamente
-    posts.forEach(post => {
-        const tarjetaHTML = `
-            <article class="bg-white p-4 rounded-lg shadow mb-4 animate-fade-in">
-                <div class="flex items-center mb-3">
-                    <div class="w-10 h-10 rounded-full bg-blue-600 text-white flex items-center justify-center font-bold mr-3">
-                        ${post.avatar}
-                    </div>
-                    <div>
-                        <h2 class="font-bold text-gray-800">${post.autor}</h2>
-                        <p class="text-xs text-gray-500">${post.tiempo}</p>
-                    </div>
-                </div>
-                <p class="text-gray-700">${post.contenido}</p>
-            </article>
+    if (!posts.length) {
+        contenedorFeed.innerHTML = `
+            <div class="bg-white p-6 rounded-lg shadow text-center text-gray-500 text-sm">
+                No hay publicaciones guardadas. Pulsa el botón azul para agregar una.
+            </div>
         `;
-        contenedorFeed.innerHTML += tarjetaHTML;
-    });
+        return;
+    }
+
+    contenedorFeed.innerHTML = posts
+        .map(post => `
+            <article class="bg-white p-4 rounded-lg shadow mb-4" data-id="${post.id}">
+                <div class="flex items-center justify-between mb-3">
+                    <div class="flex items-center">
+                        <div class="w-10 h-10 rounded-full bg-blue-600 text-white flex items-center justify-center font-bold mr-3">
+                            ${escaparHTML(post.avatar)}
+                        </div>
+                        <div>
+                            <h2 class="font-bold text-gray-800">${escaparHTML(post.autor)}</h2>
+                            <p class="text-xs text-gray-500">ID: ${post.id} · ${escaparHTML(post.tiempo)}</p>
+                        </div>
+                    </div>
+                    <button type="button" data-eliminar-id="${post.id}"
+                        class="text-xs text-red-600 hover:bg-red-50 px-2 py-1 rounded transition"
+                        title="Eliminar publicación">
+                        <i class="fa-solid fa-trash"></i>
+                    </button>
+                </div>
+                <p class="text-gray-700">${escaparHTML(post.contenido)}</p>
+            </article>
+        `)
+        .join('');
 }
 
-// Ejecutamos configuraciones cuando el DOM esté completamente cargado
-document.addEventListener('DOMContentLoaded', () => {
-    // 1. Renderizamos el feed inicial de publicaciones
-    renderizarFeed(postsDeEjemplo);
+async function cargarYRenderizarPosts() {
+    try {
+        const posts = await obtenerPosts();
+        renderizarFeed(posts);
+    } catch (error) {
+        console.error('Error al cargar publicaciones desde IndexedDB:', error);
+    }
+}
 
-    // 2. Evento de prueba para el botón de recargar / sincronización
+document.addEventListener('DOMContentLoaded', async() => {
+    const modal = document.getElementById('modal-post');
+    const btnAbrirModal = document.getElementById('btn-abrir-modal');
+    const btnCerrarModal = document.getElementById('btn-cerrar-modal');
+    const btnCancelarPost = document.getElementById('btn-cancelar-post');
+    const formPost = document.getElementById('form-post');
+    const inputAutor = document.getElementById('input-autor');
+    const inputContenido = document.getElementById('input-contenido');
+    const contenedorFeed = document.getElementById('feed');
     const btnSync = document.getElementById('btn-sync');
-    if (btnSync) {
-        btnSync.addEventListener('click', () => {
-            alert('Pronto aquí implementaremos la sincronización con Background Sync.');
+
+    const abrirModal = () => {
+        if (modal) {
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+        if (inputAutor) {
+            inputAutor.focus();
+        }
+    };
+
+    const cerrarModal = () => {
+        if (modal) {
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+        if (formPost) {
+            formPost.reset();
+        }
+    };
+
+    if (btnAbrirModal) {
+        btnAbrirModal.addEventListener('click', abrirModal);
+    }
+
+    if (btnCerrarModal) {
+        btnCerrarModal.addEventListener('click', cerrarModal);
+    }
+
+    if (btnCancelarPost) {
+        btnCancelarPost.addEventListener('click', cerrarModal);
+    }
+
+    if (formPost) {
+        formPost.addEventListener('submit', async(e) => {
+            e.preventDefault();
+            if (!inputAutor || !inputContenido) return;
+            if (!inputAutor.value.trim() || !inputContenido.value.trim()) return;
+
+            await agregarPost({
+                autor: inputAutor.value,
+                contenido: inputContenido.value
+            });
+
+            cerrarModal();
+            await cargarYRenderizarPosts();
         });
     }
+
+    if (contenedorFeed) {
+        contenedorFeed.addEventListener('click', async(e) => {
+            const btnEliminar = e.target.closest('[data-eliminar-id]');
+            if (!btnEliminar) return;
+
+            const id = btnEliminar.dataset.eliminarId;
+            await eliminarPost(id);
+            await cargarYRenderizarPosts();
+        });
+    }
+
+    if (btnSync) {
+        btnSync.addEventListener('click', async() => {
+            await cargarYRenderizarPosts();
+            alert('Feed actualizado desde IndexedDB.');
+        });
+    }
+
+    await seedInitialPostsIfEmpty();
+    await cargarYRenderizarPosts();
 });
 
-// 3. Verificamos si el navegador soporta Service Workers
+// Registro de Service Worker
 if ('serviceWorker' in navigator) {
-    // Intentamos registrar el archivo sw.js que estará en la raíz del proyecto
     navigator.serviceWorker.register('/sw.js')
         .then(registro => {
             console.log('¡Éxito! Service Worker registrado correctamente.', registro);
