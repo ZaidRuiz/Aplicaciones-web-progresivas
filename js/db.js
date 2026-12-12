@@ -1,23 +1,8 @@
-// js/db.js - Capa de persistencia con IndexedDB y cola de sincronización (librería idb v7)
-
+// js/db.js - Persistencia local en IndexedDB y cola de sincronización
 const DB_NAME = 'DevConnectDB';
 const DB_VERSION = 2;
 const STORE_NAME = 'posts';
 const QUEUE_STORE = 'syncQueue';
-
-const postsSemilla = [{
-        autor: 'Ana Martínez',
-        tiempo: 'Hace 5 minutos',
-        contenido: '¡Logré configurar mi Service Worker con estrategia Cache First! 🚀',
-        avatar: 'A'
-    },
-    {
-        autor: 'Carlos López',
-        tiempo: 'Hace 15 minutos',
-        contenido: 'Probando el renderizado dinámico en el cliente para el App Shell de DevConnect.',
-        avatar: 'C'
-    }
-];
 
 async function initDB() {
     return idb.openDB(DB_NAME, DB_VERSION, {
@@ -41,44 +26,49 @@ async function initDB() {
     });
 }
 
-async function seedInitialPostsIfEmpty() {
-    const db = await initDB();
-    const count = await db.count(STORE_NAME);
-    if (count === 0) {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        for (const post of postsSemilla) {
-            await tx.store.add(post);
-        }
-        await tx.done;
-    }
-}
-
 async function obtenerPosts() {
     const db = await initDB();
     const items = await db.getAll(STORE_NAME);
-    return items.sort((a, b) => b.id - a.id);
+    return items.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0) || b.id - a.id);
 }
 
-async function agregarPost({ autor, contenido }, opciones = { encolarSync: true }) {
+async function agregarPostLocal({ autor, contenido, firestoreId = null, sincronizado = false, timestamp = Date.now(), tiempo = null }, opciones = { encolarSync: false }) {
     const db = await initDB();
     const autorLimpio = autor.trim();
     const contenidoLimpio = contenido.trim();
     const avatar = autorLimpio.charAt(0).toUpperCase() || 'U';
-    const hora = new Date().toLocaleTimeString('es-MX', {
-        hour: '2-digit',
-        minute: '2-digit'
-    });
+    const hora = tiempo || `Hoy · ${new Date(timestamp).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`;
+
+    if (firestoreId) {
+        const existentes = await db.getAll(STORE_NAME);
+        const previo = existentes.find(p => p.firestoreId === firestoreId);
+        if (previo) {
+            const actualizado = {
+                ...previo,
+                autor: autorLimpio,
+                contenido: contenidoLimpio,
+                avatar,
+                tiempo: hora,
+                timestamp,
+                sincronizado: true
+            };
+            await db.put(STORE_NAME, actualizado);
+            return actualizado;
+        }
+    }
 
     const nuevoRegistro = {
         autor: autorLimpio,
-        tiempo: `Hoy · ${hora}`,
         contenido: contenidoLimpio,
         avatar,
-        sincronizado: navigator.onLine
+        tiempo: hora,
+        timestamp,
+        firestoreId,
+        sincronizado
     };
 
     const id = await db.add(STORE_NAME, nuevoRegistro);
-    const postGuardado = {...nuevoRegistro, id };
+    const postGuardado = { ...nuevoRegistro, id };
 
     if (opciones.encolarSync) {
         await encolarOperacion({
@@ -90,29 +80,97 @@ async function agregarPost({ autor, contenido }, opciones = { encolarSync: true 
     return postGuardado;
 }
 
-async function eliminarPost(id, opciones = { encolarSync: true }) {
+async function vincularFirestoreIdLocal(localId, firestoreId) {
+    const db = await initDB();
+    const actual = await db.get(STORE_NAME, Number(localId));
+    if (!actual) return;
+    await db.put(STORE_NAME, {
+        ...actual,
+        firestoreId,
+        sincronizado: true
+    });
+}
+
+async function eliminarPostLocal(id, opciones = { encolarSync: false }) {
     const db = await initDB();
     const postId = Number(id);
+    const post = await db.get(STORE_NAME, postId);
     await db.delete(STORE_NAME, postId);
 
-    if (opciones.encolarSync) {
+    if (opciones.encolarSync && post) {
         await encolarOperacion({
             tipo: 'ELIMINAR_POST',
-            payload: { id: postId }
+            payload: {
+                id: postId,
+                firestoreId: post.firestoreId || null
+            }
         });
+    }
+
+    return post?.firestoreId || null;
+}
+
+async function sincronizarPostsDesdeFirestore(docsFirestore) {
+    const db = await initDB();
+    const locales = await db.getAll(STORE_NAME);
+    const pendientes = await db.getAll(QUEUE_STORE);
+    const idsEliminadosPendientes = new Set(
+        pendientes
+            .filter(op => op.estado === 'pendiente' && op.tipo === 'ELIMINAR_POST' && op.payload?.firestoreId)
+            .map(op => op.payload.firestoreId)
+    );
+
+    const remotosIds = new Set();
+
+    for (const doc of docsFirestore) {
+        if (idsEliminadosPendientes.has(doc.id)) continue;
+        remotosIds.add(doc.id);
+
+        const data = doc.data();
+        const ts = data.createdAt?.toMillis ? data.createdAt.toMillis() : (data.timestamp || Date.now());
+        const hora = data.tiempo || `Hoy · ${new Date(ts).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`;
+        const existente = locales.find(p => p.firestoreId === doc.id);
+
+        if (existente) {
+            await db.put(STORE_NAME, {
+                ...existente,
+                autor: data.autor || existente.autor,
+                contenido: data.contenido || existente.contenido,
+                avatar: (data.autor || 'U').charAt(0).toUpperCase(),
+                tiempo: hora,
+                timestamp: ts,
+                firestoreId: doc.id,
+                sincronizado: true
+            });
+        } else {
+            await db.add(STORE_NAME, {
+                autor: data.autor || 'Anónimo',
+                contenido: data.contenido || '',
+                avatar: (data.autor || 'A').charAt(0).toUpperCase(),
+                tiempo: hora,
+                timestamp: ts,
+                firestoreId: doc.id,
+                sincronizado: true
+            });
+        }
+    }
+
+    const actualizadosLocales = await db.getAll(STORE_NAME);
+    for (const item of actualizadosLocales) {
+        if (item.firestoreId && !remotosIds.has(item.firestoreId)) {
+            await db.delete(STORE_NAME, item.id);
+        }
     }
 }
 
 async function encolarOperacion({ tipo, payload }) {
     const db = await initDB();
-    const operacion = {
+    return db.add(QUEUE_STORE, {
         tipo,
         payload,
         estado: 'pendiente',
-        creadoEn: new Date().toISOString(),
-        sinConexionAlCrear: !navigator.onLine
-    };
-    return db.add(QUEUE_STORE, operacion);
+        creadoEn: new Date().toISOString()
+    });
 }
 
 async function obtenerColaPendiente() {

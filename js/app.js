@@ -1,8 +1,8 @@
-// js/app.js - App Shell, Service Worker, IndexedDB, Background Sync y Renderizado Dinámico (CSR)
-
+// js/app.js - App Shell, IndexedDB, Cloud Firestore (onSnapshot) y Background Sync
 console.log('App Shell de DevConnect inicializado correctamente.');
 
 const SYNC_TAG = 'sync-posts';
+let unsubscribeFirestore = null;
 
 function escaparHTML(texto = '') {
     return texto
@@ -36,7 +36,9 @@ function renderizarFeed(posts) {
                         </div>
                         <div>
                             <h2 class="font-bold text-gray-800">${escaparHTML(post.autor)}</h2>
-                            <p class="text-xs text-gray-500">ID: ${post.id} · ${escaparHTML(post.tiempo)}</p>
+                            <p class="text-xs text-gray-500">
+                                ${escaparHTML(post.tiempo)} · ${post.sincronizado ? 'Firestore' : 'Pendiente sync'}
+                            </p>
                         </div>
                     </div>
                     <button type="button" data-eliminar-id="${post.id}"
@@ -60,7 +62,52 @@ async function cargarYRenderizarPosts() {
     }
 }
 
+async function enviarPostAFirestore({ autor, contenido, timestamp = Date.now(), tiempo = null }) {
+    const hora = tiempo || `Hoy · ${new Date(timestamp).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`;
+    const docRef = await dbFirestore.collection(POSTS_COLLECTION).add({
+        autor: autor.trim(),
+        contenido: contenido.trim(),
+        tiempo: hora,
+        timestamp,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    return docRef.id;
+}
+
+async function procesarColaPendienteDesdeApp() {
+    if (!navigator.onLine) return 0;
+
+    const db = await initDB();
+    const pendientes = await obtenerColaPendiente();
+    let procesadas = 0;
+
+    for (const op of pendientes) {
+        try {
+            if (op.tipo === 'CREAR_POST') {
+                const firestoreId = await enviarPostAFirestore(op.payload);
+                if (op.payload?.id) {
+                    await vincularFirestoreIdLocal(op.payload.id, firestoreId);
+                }
+            } else if (op.tipo === 'ELIMINAR_POST' && op.payload?.firestoreId) {
+                await dbFirestore.collection(POSTS_COLLECTION).doc(op.payload.firestoreId).delete();
+            }
+
+            await db.delete(QUEUE_STORE, op.id);
+            procesadas++;
+        } catch (error) {
+            console.error(`Error al sincronizar operación #${op.id}:`, error);
+        }
+    }
+
+    return procesadas;
+}
+
 async function solicitarSincronizacionSegundoPlano() {
+    if (navigator.onLine) {
+        await procesarColaPendienteDesdeApp();
+        await cargarYRenderizarPosts();
+    }
+
     if (!('serviceWorker' in navigator)) return;
 
     try {
@@ -76,7 +123,25 @@ async function solicitarSincronizacionSegundoPlano() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', async() => {
+function iniciarEscuchaTiempoRealFirestore() {
+    if (unsubscribeFirestore) {
+        unsubscribeFirestore();
+    }
+
+    if (typeof dbFirestore === 'undefined') return;
+
+    unsubscribeFirestore = dbFirestore
+        .collection(POSTS_COLLECTION)
+        .orderBy('createdAt', 'desc')
+        .onSnapshot(async (snapshot) => {
+            await sincronizarPostsDesdeFirestore(snapshot.docs);
+            await cargarYRenderizarPosts();
+        }, (error) => {
+            console.error('Error en listener onSnapshot de Firestore:', error);
+        });
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
     const modal = document.getElementById('modal-post');
     const btnAbrirModal = document.getElementById('btn-abrir-modal');
     const btnCerrarModal = document.getElementById('btn-cerrar-modal');
@@ -107,30 +172,40 @@ document.addEventListener('DOMContentLoaded', async() => {
         }
     };
 
-    if (btnAbrirModal) {
-        btnAbrirModal.addEventListener('click', abrirModal);
-    }
-
-    if (btnCerrarModal) {
-        btnCerrarModal.addEventListener('click', cerrarModal);
-    }
-
-    if (btnCancelarPost) {
-        btnCancelarPost.addEventListener('click', cerrarModal);
-    }
+    btnAbrirModal?.addEventListener('click', abrirModal);
+    btnCerrarModal?.addEventListener('click', cerrarModal);
+    btnCancelarPost?.addEventListener('click', cerrarModal);
 
     if (formPost) {
-        formPost.addEventListener('submit', async(e) => {
+        formPost.addEventListener('submit', async (e) => {
             e.preventDefault();
-            if (!inputAutor || !inputContenido) return;
-            if (!inputAutor.value.trim() || !inputContenido.value.trim()) return;
+            const autor = inputAutor?.value.trim() || '';
+            const contenido = inputContenido?.value.trim() || '';
+            if (!autor || !contenido) return;
 
-            await agregarPost({
-                autor: inputAutor.value,
-                contenido: inputContenido.value
-            });
+            const timestamp = Date.now();
+            const tiempo = `Hoy · ${new Date(timestamp).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })}`;
 
-            await solicitarSincronizacionSegundoPlano();
+            if (navigator.onLine) {
+                try {
+                    const firestoreId = await enviarPostAFirestore({ autor, contenido, timestamp, tiempo });
+                    await agregarPostLocal({
+                        autor,
+                        contenido,
+                        firestoreId,
+                        sincronizado: true,
+                        timestamp,
+                        tiempo
+                    }, { encolarSync: false });
+                } catch (err) {
+                    console.warn('Fallo directo a Firestore, guardando en cola local:', err);
+                    await agregarPostLocal({ autor, contenido, sincronizado: false, timestamp, tiempo }, { encolarSync: true });
+                    await solicitarSincronizacionSegundoPlano();
+                }
+            } else {
+                await agregarPostLocal({ autor, contenido, sincronizado: false, timestamp, tiempo }, { encolarSync: true });
+                await solicitarSincronizacionSegundoPlano();
+            }
 
             cerrarModal();
             await cargarYRenderizarPosts();
@@ -138,34 +213,44 @@ document.addEventListener('DOMContentLoaded', async() => {
     }
 
     if (contenedorFeed) {
-        contenedorFeed.addEventListener('click', async(e) => {
+        contenedorFeed.addEventListener('click', async (e) => {
             const btnEliminar = e.target.closest('[data-eliminar-id]');
             if (!btnEliminar) return;
 
             const id = btnEliminar.dataset.eliminarId;
-            await eliminarPost(id);
-            await solicitarSincronizacionSegundoPlano();
+            const firestoreId = await eliminarPostLocal(id, { encolarSync: !navigator.onLine });
+
+            if (navigator.onLine && firestoreId) {
+                try {
+                    await dbFirestore.collection(POSTS_COLLECTION).doc(firestoreId).delete();
+                } catch (err) {
+                    console.warn('Error al eliminar en Firestore:', err);
+                }
+            } else if (!navigator.onLine) {
+                await solicitarSincronizacionSegundoPlano();
+            }
+
             await cargarYRenderizarPosts();
         });
     }
 
     if (btnSync) {
-        btnSync.addEventListener('click', async() => {
+        btnSync.addEventListener('click', async () => {
             await solicitarSincronizacionSegundoPlano();
             await cargarYRenderizarPosts();
             const pendientes = await contarPendientesSync();
-            alert(`Feed actualizado. Operaciones pendientes en cola: ${pendientes}`);
+            alert(`Feed sincronizado. Operaciones pendientes en cola: ${pendientes}`);
         });
     }
 
-    window.addEventListener('online', async() => {
-        console.log('Conexión restablecida: solicitando sincronización de cola...');
+    window.addEventListener('online', async () => {
+        console.log('Conexión restablecida: sincronizando cola con Firestore...');
         await solicitarSincronizacionSegundoPlano();
-        await cargarYRenderizarPosts();
+        iniciarEscuchaTiempoRealFirestore();
     });
 
     if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.addEventListener('message', async(event) => {
+        navigator.serviceWorker.addEventListener('message', async (event) => {
             if (event.data?.type === 'SYNC_COMPLETED') {
                 console.log(`Cola sincronizada (${event.data.procesadas} operación(es)).`);
                 await cargarYRenderizarPosts();
@@ -173,11 +258,13 @@ document.addEventListener('DOMContentLoaded', async() => {
         });
     }
 
-    await seedInitialPostsIfEmpty();
     await cargarYRenderizarPosts();
+    if (navigator.onLine) {
+        await procesarColaPendienteDesdeApp();
+    }
+    iniciarEscuchaTiempoRealFirestore();
 });
 
-// Registro de Service Worker
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js')
         .then(registro => {
